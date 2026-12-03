@@ -1096,6 +1096,13 @@ final class RemoteConnection: ObservableObject {
         sendCAT(fromB ? "BA;FA;" : "AB;FB;")
     }
 
+    func swapVFOs() {
+        guard live else { return }
+        // Confirmed in LAN10Remote.exe: both the VFO caption and MAIN↔SUB issue SV;.
+        // The regular CAT poll updates FA/FB/VS and redraws both receiver panels.
+        sendCAT("SV;")
+    }
+
     func scopeMode(_ rx: Int) -> Int? {
         guard let value = scopeSettings[rx * 10 + 6], (0...11).contains(value) else { return nil }
         return value < 3 ? value : value / 3 - 1
@@ -1332,6 +1339,7 @@ struct RemoteView: View {
     @State private var filterPopover: Int?
     @State private var filterEditMode: [Int: Int] = [:]
     @State private var clarifierPopover: Int?
+    @State private var qmbPopup: Int?
     private let panelBackground = Color(red: 0.10, green: 0.13, blue: 0.18)
     private let scopeBackground = Color(red: 0.045, green: 0.07, blue: 0.10)
     private let instrumentAccent = Color(red: 0.42, green: 0.86, blue: 0.79)
@@ -2187,8 +2195,15 @@ struct RemoteView: View {
         VStack(alignment: .leading, spacing: 3) {
             meterSelectionMenu(rx: secondary ? 1 : 0)
             HStack {
-                Text(secondary ? (remote.mainUsesVFOA ? "VFO B" : "VFO A")
-                               : (remote.mainUsesVFOA ? "VFO A" : "VFO B"))
+                Button {
+                    remote.swapVFOs()
+                } label: {
+                    Text(secondary ? (remote.mainUsesVFOA ? "VFO B" : "VFO A")
+                                   : (remote.mainUsesVFOA ? "VFO A" : "VFO B"))
+                }
+                .buttonStyle(.plain)
+                .help("Trocar o VFO MAIN/SUB, como no botão de identificação do rádio original.")
+                .disabled(!remote.live)
                     .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
                 Spacer()
                 modePicker(rx: secondary ? 1 : 0)
@@ -2197,7 +2212,29 @@ struct RemoteView: View {
             HStack(spacing: 4) {
                 Button(secondary ? "B → A" : "A → B") { remote.copyVFO(fromB: secondary) }
                     .disabled(!remote.live || remote.vfoA == nil || remote.vfoB == nil)
-                pendingControl("QMB")
+                Button("MAIN↔SUB") { remote.swapVFOs() }
+                    .disabled(!remote.live)
+                    .help("Trocar VFO MAIN/SUB (CAT SV; no executável original).")
+                Button("QMB") { addQMBItem(rx: secondary ? 1 : 0) }
+                    .disabled(!remote.live || frequency == nil)
+                    .help("Guardar a frequência e modo atuais na lista QMB.")
+                    .contextMenu {
+                        let items = Array(loadQMBItems().prefix(qmbItemLimit))
+                        Text("QMB · \(items.count)/\(qmbItemLimit)")
+                        if items.isEmpty {
+                            Text("Lista vazia")
+                        } else {
+                            ForEach(Array(items.enumerated()), id: \.element.id) { index, item in
+                                Button("\(index + 1). \(String(format: "%llu", item.frequency)) · \(item.mode)") {
+                                    remote.tune(item.frequency, secondary: secondary)
+                                    remote.changeMode(item.mode, rx: secondary ? 1 : 0)
+                                }
+                                .disabled(!remote.live)
+                            }
+                            Divider()
+                            Button("Apagar lista QMB", role: .destructive) { saveQMBItems([]) }
+                        }
+                    }
                 clarifierButton(rx: secondary ? 1 : 0)
                 rfFilterPicker(rx: secondary ? 1 : 0)
             }
