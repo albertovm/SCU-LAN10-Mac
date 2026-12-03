@@ -148,6 +148,8 @@ final class RemoteConnection: ObservableObject {
     @Published private(set) var rfGains: [Int: Int] = [:]
     @Published private(set) var filterShifts: [Int: Int] = [:]
     @Published private(set) var filterWidths: [Int: Int] = [:]
+    @Published private(set) var vctEnabled: [Int: Bool] = [:]
+    @Published private(set) var vctValues: [Int: Int] = [:]
     @Published private(set) var clarifierRX: [Int: Bool] = [:]
     @Published private(set) var clarifierTX: [Int: Bool] = [:]
     @Published private(set) var clarifierOffsets: [Int: Int] = [:]
@@ -252,6 +254,8 @@ final class RemoteConnection: ObservableObject {
         rfGains = [:]
         filterShifts = [:]
         filterWidths = [:]
+        vctEnabled = [:]
+        vctValues = [:]
         clarifierRX = [:]
         clarifierTX = [:]
         clarifierOffsets = [:]
@@ -588,6 +592,13 @@ final class RemoteConnection: ObservableObject {
                     filterWidths[rx] = width
                 }
             }
+            if line.hasPrefix("VT"), line.count == 8, let raw = Int(line.dropFirst(2)) {
+                let rx = raw / 100_000
+                if (0...1).contains(rx) {
+                    vctEnabled[rx] = (raw / 10_000) % 10 == 1
+                    vctValues[rx] = (raw / 10) % 1_000
+                }
+            }
             if line.hasPrefix("CF"), line.count == 10 {
                 let chars = Array(line)
                 if let rx = chars[2].wholeNumberValue, (0...1).contains(rx) {
@@ -812,7 +823,7 @@ final class RemoteConnection: ObservableObject {
         }
         heartbeat = (heartbeat + 1) % 5
         switch heartbeat {
-        case 1: sendCAT("PS;VS;FA;FB;MD0;MD1;NB0;NR0;BC0;NB1;NR1;BC1;RG0;RG1;TX;VX;PR0;ML0;MG;KP;KS;")
+        case 1: sendCAT("PS;VS;FA;FB;MD0;MD1;NB0;NR0;BC0;NB1;NR1;BC1;RG0;RG1;VT0;VT1;TX;VX;PR0;ML0;MG;KP;KS;")
         case 2: sendCAT("VS;FA;FB;SS04;SS05;SS06;SS08;FD001;FD002;IS0;SH0;")
         case 3: sendCAT("VS;FA;FB;SS14;SS15;SS16;SS18;FD101;FD102;IS1;SH1;")
         case 4: sendCAT("VS;FA;FB;AN0;RA0;PA0;GT0;AN1;RA1;PA1;GT1;RF0;RF1;CO00;CO02;CO10;CO12;BP00;BP10;CF000;CF001;CF100;CF101;SY;ST;AC;PC;ML0;VG;VD;AV;NL0;RL0;RL1;OS0;OS1;CT0;CT1;CN00;CN10;AS1;")
@@ -955,6 +966,25 @@ final class RemoteConnection: ObservableObject {
     func setReceiverAudioVolume(_ value: Int, rx: Int) {
         guard (0...1).contains(rx), (0...100).contains(value) else { return }
         receiverAudioVolumes[rx] = value
+    }
+
+    func toggleVCTune(_ rx: Int) {
+        guard live, (0...1).contains(rx), let enabled = vctEnabled[rx] else { return }
+        sendCAT("VT\(rx)\(enabled ? 0 : 1)+0;VT\(rx);")
+    }
+
+    func adjustVCTune(_ amount: Int, rx: Int) {
+        guard live, (0...1).contains(rx), vctEnabled[rx] == true, (-999...999).contains(amount), amount != 0 else { return }
+        sendCAT(String(format: "VT%d1%+d;VT%d;", rx, amount, rx))
+    }
+
+    func moveVCTuneSlider(to value: Int, rx: Int) {
+        guard live, (0...1).contains(rx), vctEnabled[rx] == true,
+              let current = vctValues[rx], (0...176).contains(value) else { return }
+        let delta = value - current
+        guard delta != 0 else { return }
+        vctValues[rx] = value
+        sendCAT(String(format: "VT%d1%+d;VT%d;", rx, delta > 0 ? 8 : -8, rx))
     }
 
     func setClarifier(rx: Int, receive: Bool? = nil, transmit: Bool? = nil, offset: Int? = nil) {
@@ -2164,6 +2194,7 @@ struct RemoteView: View {
                 Text(remote.rfGains[secondary ? 1 : 0].map(String.init) ?? "—").font(.caption.monospacedDigit())
             }.disabled(!remote.live || remote.rfGains[secondary ? 1 : 0] == nil)
             filterResponse(rx: secondary ? 1 : 0)
+            vctuneControls(rx: secondary ? 1 : 0)
             HStack {
                 Spacer()
                 Text(remote.transmitting ? "TX" : "RX")
@@ -2352,8 +2383,12 @@ struct RemoteView: View {
     private func filterResponse(rx: Int) -> some View {
         let shift = remote.filterShifts[rx] ?? 0
         let widthIndex = remote.filterWidths[rx] ?? 18
-        let widthsHz = [300, 400, 600, 850, 1100, 1200, 1500, 1650, 1800, 1950, 2100, 2250,
-                        2400, 2450, 2500, 2600, 2700, 3000, 3200, 3500, 4000, 3500, 4000]
+        let isSSB = ["1", "2"].contains(remote.modesByReceiver[rx] ?? "1")
+        let widthsHz = isSSB
+            ? [300, 400, 600, 850, 1100, 1200, 1500, 1650, 1800, 1950, 2100, 2250, 2400, 2450,
+               2500, 2600, 2700, 2800, 2900, 3000, 3200, 3500, 4000]
+            : [50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 600, 800, 1200, 1400, 1700,
+               2000, 2400, 3000, 3200, 3500, 4000, 3500, 4000]
         let widthHz = widthsHz[min(max(widthIndex - 1, 0), widthsHz.count - 1)]
         return VStack(spacing: 1) {
             HStack {
@@ -2408,6 +2443,27 @@ struct RemoteView: View {
         .background(Color.black.opacity(0.7))
         .overlay(alignment: .top) { Rectangle().fill(.red.opacity(0.8)).frame(height: 1) }
         .accessibilityElement(children: .contain)
+    }
+
+    private func vctuneControls(rx: Int) -> some View {
+        HStack(spacing: 5) {
+            Button("VC TUNE") { remote.toggleVCTune(rx) }
+                .buttonStyle(.bordered)
+                .tint(remote.vctEnabled[rx] == true ? instrumentAccent : nil)
+                .disabled(!remote.live || remote.vctEnabled[rx] == nil)
+            Button { remote.adjustVCTune(-1, rx: rx) } label: { Image(systemName: "minus") }
+                .buttonStyle(.bordered).disabled(!remote.live || remote.vctEnabled[rx] != true)
+            Slider(value: Binding(
+                get: { Double(remote.vctValues[rx] ?? 88) },
+                set: { remote.moveVCTuneSlider(to: Int($0.rounded()), rx: rx) }
+            ), in: 0...176, step: 1)
+                .tint(.red)
+                .disabled(!remote.live || remote.vctEnabled[rx] != true || remote.vctValues[rx] == nil)
+                .accessibilityLabel("Ajuste VC Tune \(rx == 0 ? "MAIN" : "SUB")")
+            Button { remote.adjustVCTune(1, rx: rx) } label: { Image(systemName: "plus") }
+                .buttonStyle(.bordered).disabled(!remote.live || remote.vctEnabled[rx] != true)
+        }
+        .controlSize(.small)
     }
 
     private func clarifierButton(rx: Int) -> some View {
