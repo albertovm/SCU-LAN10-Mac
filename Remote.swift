@@ -179,7 +179,10 @@ final class RemoteConnection: ObservableObject {
     @Published var audioVolume = 0.65 { didSet { audioPlayer.setVolume(audioMuted ? 0 : audioVolume) } }
     @Published var audioMuted = false { didSet { audioPlayer.setVolume(audioMuted ? 0 : audioVolume) } }
     @Published var receiverAudioVolumes: [Int: Int] = [0: 50, 1: 50] {
-        didSet { for rx in 0...1 { audioPlayer.setChannelVolume(Double(receiverAudioVolumes[rx] ?? 50) / 100, channel: rx) } }
+        didSet { for rx in 0...1 { applyReceiverAudioVolume(rx) } }
+    }
+    @Published var receiverAudioMuted: [Int: Bool] = [0: false, 1: false] {
+        didSet { for rx in 0...1 { applyReceiverAudioVolume(rx) } }
     }
     static let scopeSpans = [1, 2, 5, 10, 20, 50, 100, 200, 500, 1000]
     var mainFrequency: UInt64? { mainUsesVFOA ? vfoA : vfoB }
@@ -953,19 +956,33 @@ final class RemoteConnection: ObservableObject {
     }
 
     func setFilterShift(_ value: Int, rx: Int) {
-        guard live, (0...1).contains(rx), (-9999...9999).contains(value), filterShifts[rx] != nil else { return }
+        guard live, (0...1).contains(rx), (-1200...1200).contains(value), filterShifts[rx] != nil else { return }
         let sign = value < 0 ? "-" : "+"
         sendCAT(String(format: "IS%d0%@%04d;IS%d;", rx, sign, abs(value), rx))
     }
 
     func setFilterWidth(_ value: Int, rx: Int) {
-        guard live, (0...1).contains(rx), (1...23).contains(value), filterWidths[rx] != nil else { return }
+        let isSSB = ["1", "2"].contains(modesByReceiver[rx] ?? "1")
+        let maximum = isSSB ? 23 : 21
+        guard live, (0...1).contains(rx), (1...maximum).contains(value), filterWidths[rx] != nil else { return }
         sendCAT(String(format: "SH%d0%02d;SH%d;", rx, value, rx))
     }
 
     func setReceiverAudioVolume(_ value: Int, rx: Int) {
         guard (0...1).contains(rx), (0...100).contains(value) else { return }
         receiverAudioVolumes[rx] = value
+    }
+
+    func toggleReceiverAudioMute(_ rx: Int) {
+        guard (0...1).contains(rx) else { return }
+        receiverAudioMuted[rx] = !(receiverAudioMuted[rx] ?? false)
+    }
+
+    private func applyReceiverAudioVolume(_ rx: Int) {
+        guard (0...1).contains(rx) else { return }
+        let muted = receiverAudioMuted[rx] ?? false
+        let volume = Double(receiverAudioVolumes[rx] ?? 50) / 100
+        audioPlayer.setChannelVolume(muted ? 0 : volume, channel: rx)
     }
 
     func toggleVCTune(_ rx: Int) {
@@ -1226,9 +1243,14 @@ struct RemoteView: View {
     @AppStorage("remoteReceiveBuffer") private var receiveBuffer = 100
     @AppStorage("remoteQMBItems") private var qmbItemsJSON = "[]"
     @AppStorage("remoteQMBCount") private var qmbItemLimit = 5
+    @AppStorage("remoteMainMeterType") private var mainMeterType = 0
+    @AppStorage("remoteSubMeterType") private var subMeterType = 0
+    @AppStorage("remoteMainMeterAnalog") private var mainMeterAnalog = false
+    @AppStorage("remoteSubMeterAnalog") private var subMeterAnalog = false
     @AppStorage("remoteFastFrequencyStep") private var fastFrequencyStep: Int = 1_000
     @AppStorage("remoteTuningFrequencyStep") private var tuningFrequencyStep: Int = 1
     @State private var scopeWheelRemainder: [Int: Double] = [:]
+    private let meterKinds = ["PO", "COMP", "TEMP", "ALC", "VDD", "ID", "SWR"]
     @State private var password = ""
     @State private var showingSetup = false
     @State private var gainDraft: Double?
@@ -2129,18 +2151,12 @@ struct RemoteView: View {
     }
 
     private func receiverControls(_ secondary: Bool, frequency: UInt64?) -> some View {
-        VStack(alignment: .leading, spacing: 9) {
-            HStack(spacing: 8) {
-                Text("S").font(.caption.monospaced().weight(.bold))
-                ForEach(["1", "3", "5", "7", "9", "+20", "+40", "+60"], id: \.self) { tick in
-                    Text(tick).frame(maxWidth: .infinity)
-                }
-            }.font(.caption2.monospacedDigit()).foregroundStyle(.tertiary)
-                .padding(5).background(scopeBackground, in: RoundedRectangle(cornerRadius: 5))
+        VStack(alignment: .leading, spacing: 3) {
+            meterSelectionMenu(rx: secondary ? 1 : 0)
             HStack {
                 Text(secondary ? (remote.mainUsesVFOA ? "VFO B" : "VFO A")
                                : (remote.mainUsesVFOA ? "VFO A" : "VFO B"))
-                    .font(.caption.weight(.semibold)).foregroundStyle(.secondary)
+                    .font(.system(size: 10, weight: .semibold)).foregroundStyle(.secondary)
                 Spacer()
                 modePicker(rx: secondary ? 1 : 0)
             }
@@ -2157,7 +2173,7 @@ struct RemoteView: View {
                 receivePicker("ATT", command: "RA", rx: secondary ? 1 : 0, options: [(0,"Off"), (1,"6"), (2,"12"), (3,"18")])
                 receivePicker("IPO", command: "PA", rx: secondary ? 1 : 0, options: [(0,"IPO"), (1,"AMP1"), (2,"AMP2")])
                 receivePicker("AGC", command: "GT", rx: secondary ? 1 : 0, options: [(0,"Off"), (4,"Fast"), (1,"Mid"), (2,"Slow"), (3,"Auto")])
-            }.controlSize(.small)
+            }.controlSize(.mini)
             HStack {
                 filter("NB", command: "NB", rx: secondary ? 1 : 0)
                 filter("DNR", command: "NR", rx: secondary ? 1 : 0)
@@ -2166,14 +2182,19 @@ struct RemoteView: View {
                 filterButton("NOTCH", rx: secondary ? 1 : 0, type: 1)
                 filterButton("CONT", rx: secondary ? 1 : 0, type: 0)
                 filterButton("APF", rx: secondary ? 1 : 0, type: 2)
-            }.controlSize(.small)
+            }.controlSize(.mini)
             HStack {
                 filterAdjustButton(rx: secondary ? 1 : 0, shift: true)
                 filterAdjustButton(rx: secondary ? 1 : 0, shift: false)
                 Spacer()
             }
             HStack {
-                Image(systemName: "speaker.fill").font(.caption).foregroundStyle(instrumentAccent)
+                Button { remote.toggleReceiverAudioMute(secondary ? 1 : 0) } label: {
+                    Image(systemName: remote.receiverAudioMuted[secondary ? 1 : 0] == true ? "speaker.slash.fill" : "speaker.fill")
+                        .font(.system(size: 10)).foregroundStyle(instrumentAccent)
+                }
+                .buttonStyle(.plain)
+                .help("Silenciar ou reativar o áudio deste receptor.")
                 Slider(value: Binding(
                     get: { Double(remote.receiverAudioVolumes[secondary ? 1 : 0] ?? 50) },
                     set: { remote.setReceiverAudioVolume(Int($0.rounded()), rx: secondary ? 1 : 0) }
@@ -2181,9 +2202,9 @@ struct RemoteView: View {
                     .accessibilityLabel("Volume de áudio \(secondary ? "SUB" : "MAIN")")
                 Text(String(remote.receiverAudioVolumes[secondary ? 1 : 0] ?? 50))
                     .font(.caption.monospacedDigit()).frame(width: 26, alignment: .trailing)
-            }
+            }.frame(height: 17)
             HStack {
-                Text("Ganho RF").font(.caption)
+                Text("RF").font(.system(size: 10, weight: .medium))
                 Slider(value: Binding(get: { gainDraft ?? Double(remote.rfGains[secondary ? 1 : 0] ?? 0) },
                                       set: { gainDraft = $0 }), in: 0...255, step: 1) { editing in
                     if !editing, let gainDraft {
@@ -2191,7 +2212,7 @@ struct RemoteView: View {
                         self.gainDraft = nil
                     }
                 }.accessibilityLabel("Ganho RF de recepção")
-                Text(remote.rfGains[secondary ? 1 : 0].map(String.init) ?? "—").font(.caption.monospacedDigit())
+                Text(remote.rfGains[secondary ? 1 : 0].map(String.init) ?? "—").font(.system(size: 10, design: .monospaced))
             }.disabled(!remote.live || remote.rfGains[secondary ? 1 : 0] == nil)
             filterResponse(rx: secondary ? 1 : 0)
             vctuneControls(rx: secondary ? 1 : 0)
@@ -2213,7 +2234,48 @@ struct RemoteView: View {
                               detail: "ATT 10 dB")
                 }
             }
-        }.frame(maxWidth: .infinity, alignment: .leading)
+        }.frame(maxWidth: .infinity, alignment: .leading).controlSize(.mini)
+    }
+
+    private func meterSelectionMenu(rx: Int) -> some View {
+        let meterType = rx == 0 ? $mainMeterType : $subMeterType
+        let analog = rx == 0 ? $mainMeterAnalog : $subMeterAnalog
+        let selectedType = min(6, max(0, meterType.wrappedValue))
+        let meterTicks = [
+            ["0", "10", "50", "100", "150 W"], ["0", "10", "20", "30 dB"],
+            ["50", "75", "100", "125", "150 °C"], ["0", "25", "50", "75", "100"],
+            ["0", "10", "20", "30 V"], ["0", "10", "20", "30 A"], ["1", "2", "3", "4", "5"]
+        ][selectedType]
+        return Menu {
+            Picker("Meter", selection: meterType) {
+                ForEach(0..<7, id: \.self) { index in
+                    Text("\(["A", "B", "C", "D", "E", "F", "G"][index]) · \(meterKinds[index])").tag(index)
+                }
+            }
+            Toggle("Analog", isOn: analog)
+        } label: {
+            VStack(spacing: 1) {
+                HStack(spacing: 6) {
+                    Text("S").fontWeight(.bold)
+                    ForEach(["1", "3", "5", "7", "9", "+20", "+40", "+60"], id: \.self) { tick in
+                        Text(tick).frame(maxWidth: .infinity)
+                    }
+                }
+                HStack(spacing: 6) {
+                    Text(meterKinds[selectedType]).fontWeight(.bold)
+                    ForEach(Array(meterTicks.enumerated()), id: \.offset) { _, tick in
+                        Text(tick).frame(maxWidth: .infinity)
+                    }
+                }
+            }
+            .font(.system(size: 8, weight: .medium, design: .monospaced)).foregroundStyle(.tertiary)
+            .padding(.horizontal, 4).padding(.vertical, 2)
+            .background(scopeBackground, in: RoundedRectangle(cornerRadius: 5))
+            .contentShape(Rectangle())
+        }
+        .menuStyle(.borderlessButton)
+        .help("Seleção do medidor (A–G) e apresentação analógica, conforme o menu Meter do programa original.")
+        .accessibilityLabel("Medidor do receptor \(rx == 0 ? "MAIN" : "SUB")")
     }
 
     private func frequencyDigits(_ frequency: UInt64?, secondary: Bool) -> some View {
@@ -2271,7 +2333,7 @@ struct RemoteView: View {
                 }
             }
         }
-        .font(.system(size: 38, weight: .semibold, design: .monospaced))
+        .font(.system(size: 32, weight: .semibold, design: .monospaced))
         .foregroundStyle(frequency == nil ? Color.secondary : instrumentAccent)
         .help("Metade superior do dígito aumenta o passo. Metade inferior diminui.")
         .accessibilityElement(children: .ignore)
@@ -2388,7 +2450,7 @@ struct RemoteView: View {
             ? [300, 400, 600, 850, 1100, 1200, 1500, 1650, 1800, 1950, 2100, 2250, 2400, 2450,
                2500, 2600, 2700, 2800, 2900, 3000, 3200, 3500, 4000]
             : [50, 100, 150, 200, 250, 300, 350, 400, 450, 500, 600, 800, 1200, 1400, 1700,
-               2000, 2400, 3000, 3200, 3500, 4000, 3500, 4000]
+               2000, 2400, 3000, 3200, 3500, 4000]
         let widthHz = widthsHz[min(max(widthIndex - 1, 0), widthsHz.count - 1)]
         return VStack(spacing: 1) {
             HStack {
@@ -2432,7 +2494,7 @@ struct RemoteView: View {
                     }
                 })
             }
-            .frame(height: 31)
+            .frame(height: 25)
             HStack {
                 Spacer()
                 Text("WIDTH  \(widthHz) Hz").foregroundStyle(.yellow)
