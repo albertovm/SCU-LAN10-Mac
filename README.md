@@ -17,11 +17,11 @@ The Windows `.exe` files and original manuals are not included in this repositor
 Requires Xcode Command Line Tools and macOS 13 or newer. From this directory, run:
 
 ```sh
-./build-app.sh
+bash build-app.sh
 ```
 
 The resulting app is written to `build/SCU-LAN10 Remote.app`. The program uses the radio's local-network CAT and SCU-LAN10 services. It does not include credentials.
 
 ## Current status
 
-The app is an ongoing compatibility implementation. Not every original function has been validated on the physical radio. Power, filter controls, audio routing, and other CAT functions should be checked against the radio before routine operation.
+This is an ongoing compatibility implementation. The controls have been matched to the original CAT command definitions where available, but not every function has been validated on the physical radio. Review the radio state before operating it.
