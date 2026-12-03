@@ -165,6 +165,7 @@ final class RemoteConnection: ObservableObject {
     @Published private(set) var activeMemoryChannel: [Int: Int] = [:]
     @Published private(set) var transmitting = false
     @Published private(set) var radioPowerOn: Bool?
+    @Published private(set) var meterValues: [[String: Int]] = [[:], [:]]
     @Published private(set) var micGain: Int?
     @Published private(set) var mainSpectrum: [[UInt8]] = []
     @Published private(set) var subSpectrum: [[UInt8]] = []
@@ -188,6 +189,7 @@ final class RemoteConnection: ObservableObject {
     var mainFrequency: UInt64? { mainUsesVFOA ? vfoA : vfoB }
     var subFrequency: UInt64? { mainUsesVFOA ? vfoB : vfoA }
     private var polling: Timer?
+    private var meterPolling: Timer?
     private var lastCAT = Date.distantPast
     private var catSequence: UInt16 = 0
     private var heartbeat = 0
@@ -549,6 +551,19 @@ final class RemoteConnection: ObservableObject {
 
     private func consumeCAT(_ bytes: ArraySlice<UInt8>) {
         let binary = Array(bytes)
+        if binary.count == 15, binary.starts(with: [0x53, 0x50, 0x4D]),
+           UInt8(truncatingIfNeeded: binary.dropLast().reduce(0) { $0 + Int($1) }) == binary.last {
+            let fields = ["S_MAIN", "S_SUB", "PO", "SWR", "COMP", "ALC", "VDD", "ID", "TEMP"]
+            var main = meterValues[0]
+            var sub = meterValues[1]
+            for (index, field) in fields.enumerated() {
+                let value = Int(binary[index + 3])
+                main[field] = value
+                sub[field] = value
+            }
+            meterValues = [main, sub]
+            return
+        }
         if binary.count == 10_572, binary[0] == 0x45, binary[1] == 0x38 {
             decodeMemoryChannels(Array(binary.dropFirst(2)))
             return
@@ -809,6 +824,15 @@ final class RemoteConnection: ObservableObject {
         poll()
         polling?.invalidate()
         polling = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in self?.poll() }
+        meterPolling?.invalidate()
+        meterPolling = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in self?.pollMeter() }
+    }
+
+    private func pollMeter() {
+        guard live, !powerTransition else { return }
+        let command = Array("SPMT2".utf8)
+        let checksum = UInt8(truncatingIfNeeded: command.reduce(0) { $0 + Int($1) })
+        sendCAT(command + [checksum, 0x3B])
     }
 
     private func poll() {
@@ -835,10 +859,14 @@ final class RemoteConnection: ObservableObject {
     }
 
     private func sendCAT(_ command: String) {
+        sendCAT(Array(command.utf8))
+    }
+
+    private func sendCAT(_ command: [UInt8]) {
         guard live, let cat, let session else { return }
         catSequence &+= 1
         let payload = RemoteFrame.bytes(session, count: 4) + RemoteFrame.bytes(UInt32(catSequence), count: 2)
-            + [0, 0] + Array(command.utf8)
+            + [0, 0] + command
         send(RemoteFrame(device: 1, message: 0x0105, payload: payload), on: cat)
     }
 
@@ -1142,6 +1170,8 @@ final class RemoteConnection: ObservableObject {
         live = false
         polling?.invalidate()
         polling = nil
+        meterPolling?.invalidate()
+        meterPolling = nil
         cat?.stateUpdateHandler = nil
         cat?.cancel()
         cat = nil
@@ -1186,6 +1216,8 @@ final class RemoteConnection: ObservableObject {
         live = false
         polling?.invalidate()
         polling = nil
+        meterPolling?.invalidate()
+        meterPolling = nil
         busy = false
         status = message
     }
@@ -1250,7 +1282,8 @@ struct RemoteView: View {
     @AppStorage("remoteFastFrequencyStep") private var fastFrequencyStep: Int = 1_000
     @AppStorage("remoteTuningFrequencyStep") private var tuningFrequencyStep: Int = 1
     @State private var scopeWheelRemainder: [Int: Double] = [:]
-    private let meterKinds = ["PO", "COMP", "TEMP", "ALC", "VDD", "ID", "SWR"]
+    // Meter index order is read from meterGetTypeValue in the original IL.
+    private let meterKinds = ["PO", "ALC", "SWR", "COMP", "ID", "VDD", "TEMP"]
     @State private var password = ""
     @State private var showingSetup = false
     @State private var gainDraft: Double?
@@ -2241,10 +2274,15 @@ struct RemoteView: View {
         let meterType = rx == 0 ? $mainMeterType : $subMeterType
         let analog = rx == 0 ? $mainMeterAnalog : $subMeterAnalog
         let selectedType = min(6, max(0, meterType.wrappedValue))
+        let values = remote.meterValues[rx]
+        let meterKey = meterKinds[selectedType]
+        let sKey = rx == 0 ? "S_MAIN" : "S_SUB"
+        let sValue = values[sKey] ?? 0
+        let meterValue = values[meterKey] ?? 0
         let meterTicks = [
-            ["0", "10", "50", "100", "150 W"], ["0", "10", "20", "30 dB"],
-            ["50", "75", "100", "125", "150 °C"], ["0", "25", "50", "75", "100"],
-            ["0", "10", "20", "30 V"], ["0", "10", "20", "30 A"], ["1", "2", "3", "4", "5"]
+            ["0", "10", "50", "100", "150 W"], ["0", "25", "50", "75", "100"],
+            ["1", "2", "3", "4", "5"], ["0", "10", "20", "30 dB"],
+            ["0", "10", "20", "30 A"], ["0", "10", "20", "30 V"], ["50", "75", "100", "125", "150 °C"]
         ][selectedType]
         return Menu {
             Picker("Meter", selection: meterType) {
@@ -2266,6 +2304,22 @@ struct RemoteView: View {
                     ForEach(Array(meterTicks.enumerated()), id: \.offset) { _, tick in
                         Text(tick).frame(maxWidth: .infinity)
                     }
+                    Text(analog.wrappedValue ? "ANA" : "BAR").fontWeight(.bold)
+                }
+                if analog.wrappedValue {
+                    HStack(spacing: 6) {
+                        Gauge(value: Double(sValue), in: 0...255) { Text("S") }
+                            .gaugeStyle(.accessoryCircular).tint(instrumentAccent).frame(width: 27, height: 27)
+                        Gauge(value: Double(meterValue), in: 0...255) { Text(meterKinds[selectedType]) }
+                            .gaugeStyle(.accessoryCircular).tint(.orange).frame(width: 32, height: 27)
+                    }.frame(maxWidth: .infinity, alignment: .leading)
+                } else {
+                    HStack(spacing: 5) {
+                        Text("\(sValue)").frame(width: 18, alignment: .trailing)
+                        ProgressView(value: Double(sValue), total: 255).tint(instrumentAccent)
+                        Text("\(meterValue)").frame(width: 24, alignment: .trailing)
+                        ProgressView(value: Double(meterValue), total: 255).tint(.orange)
+                    }.frame(height: 3)
                 }
             }
             .font(.system(size: 8, weight: .medium, design: .monospaced)).foregroundStyle(.tertiary)
@@ -2490,7 +2544,8 @@ struct RemoteView: View {
                         remote.setFilterShift(Int(((normalized - 0.5) * 2400).rounded()), rx: rx)
                     } else if filterEditMode[rx] == 2 {
                         let normalized = min(1, max(0, value.location.x / max(1, size.width)))
-                        remote.setFilterWidth(1 + Int((normalized * 22).rounded()), rx: rx)
+                        let maximum = isSSB ? 23.0 : 21.0
+                        remote.setFilterWidth(1 + Int((normalized * (maximum - 1)).rounded()), rx: rx)
                     }
                 })
             }
